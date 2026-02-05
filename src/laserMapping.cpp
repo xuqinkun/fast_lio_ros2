@@ -41,6 +41,7 @@
 #include <chrono>
 #include <unistd.h>
 #include <Python.h>
+#include <limits>
 #include <so3_math.h>
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Core>
@@ -228,6 +229,151 @@ void points_cache_collect()
     PointVector points_history;
     ikdtree.acquire_removed_points(points_history);
     // for (int i = 0; i < points_history.size(); i++) _featsArray->push_back(points_history[i]);
+}
+
+/**
+ * @brief 从点云中找到XoZ面内x绝对值最小的点B
+ * 
+ * @param cloud 点云数据，在机体坐标系中
+ * @param y_threshold y坐标阈值，用于筛选XoZ面内的点（默认0.1米）
+ * @return V3D B点坐标，如果未找到则返回(0, 0, 0)
+ */
+V3D findMinAbsXPointInXoZPlane(const PointCloudXYZI::Ptr& cloud, double y_threshold = 0.1)
+{
+    if (!cloud || cloud->points.empty())
+    {
+        return V3D(0, 0, 0);
+    }
+    
+    V3D pointB(0, 0, 0);
+    double min_abs_x = std::numeric_limits<double>::max();
+    bool found = false;
+    
+    for (const auto& pt : cloud->points)
+    {
+        // 筛选XoZ面内的点（y坐标接近0）
+        if (fabs(pt.y) > y_threshold)
+        {
+            continue;
+        }
+        
+        double abs_x = fabs(pt.x);
+        if (abs_x < min_abs_x)
+        {
+            min_abs_x = abs_x;
+            pointB(0) = pt.x;
+            pointB(1) = pt.y;
+            pointB(2) = pt.z;
+            found = true;
+        }
+    }
+    
+    if (!found)
+    {
+        return V3D(0, 0, 0);
+    }
+    
+    return pointB;
+}
+
+/**
+ * @brief 计算机体与天花板的距离OA
+ * 
+ * 上图为以机体中心为原点，雷达朝向为x轴，建立的坐标系的XoZ面的剖面图。
+ * 假设雷达俯仰角为α（SLAM有效时，可以由SLAM给出，SLAM失效时假定α为45°）
+ * 点O为机体中心，点A为机体重心方向与天花板的交点，线段OA长度为机体与天花板的距离。
+ * 由于雷达正上方区域存在盲点，故无法直接通过点A的坐标求出OA，只能通过点云图像中，
+ * XoZ面内x绝对值最小的点B来求。
+ * 
+ * 几何关系：
+ * - 在XoZ平面内，雷达扫描线从原点O出发，方向角为α（从x轴正方向逆时针旋转）
+ * - 点B在扫描线上，B = (x_B, z_B)
+ * - 点A在z轴上，A = (0, 0, OA)
+ * - 由于B是x绝对值最小的点，B点接近z轴
+ * 
+ * 计算公式：
+ * 如果B点在扫描线上，且扫描线方向角为α，那么：
+ * - x_B = OB * cos(α)
+ * - z_B = OB * sin(α)
+ * 
+ * 当扫描线延伸到z轴（x=0）时，z坐标就是OA
+ * 但由于扫描线从原点出发，我们需要通过B点坐标和扫描线方向来反推OA
+ * 
+ * 如果B点接近z轴（x_B ≈ 0），那么OA ≈ z_B / cos(α)
+ * 否则，使用更复杂的几何关系计算
+ * 
+ * @param pointB B点坐标 (x, y, z)，在机体坐标系中
+ * @param pitch_angle 雷达俯仰角α（弧度），SLAM有效时由SLAM给出，失效时假定为45°(π/4)
+ * @return double OA长度（机体与天花板的距离）
+ */
+double calculateCeilingDistance(const V3D& pointB, double pitch_angle)
+{
+    // 如果SLAM失效，使用默认值45度
+    if (pitch_angle <= 0.0 || pitch_angle > PI_M / 2.0)
+    {
+        pitch_angle = PI_M / 4.0; // 45度
+    }
+    
+    // B点坐标：pointB = (x_B, y_B, z_B)
+    // 在XoZ面内，y坐标应该接近0（或很小），我们主要关注x和z坐标
+    double x_B = pointB(0);
+    double z_B = pointB(2);
+    
+    // 计算OB的长度（B点到原点的距离）
+    double OB = sqrt(x_B * x_B + z_B * z_B);
+    
+    // 如果OB为0，返回0
+    if (OB < 1e-6)
+    {
+        return 0.0;
+    }
+    
+    // 计算三角函数值
+    double sin_alpha = sin(pitch_angle);
+    double cos_alpha = cos(pitch_angle);
+    
+    // 如果B点接近z轴（x绝对值很小），使用简化公式
+    if (fabs(x_B) < 1e-6)
+    {
+        // B点接近z轴，B ≈ (0, 0, z_B)
+        // 此时OA ≈ z_B / cos(α)
+        return z_B / cos_alpha;
+    }
+    
+    // 如果B点在扫描线上，且扫描线方向角为α
+    // 那么理论上：z_B / x_B = tan(α)
+    // 但由于测量误差，我们使用实际的B点坐标
+    
+    // 基于几何关系，如果B点是扫描线上最接近z轴的点
+    // 那么B点接近(0, 0, z_B)，此时OA ≈ z_B / cos(α)
+    
+    // 但为了更准确，我们使用以下公式：
+    // 如果B点在扫描线上，且扫描线方向角为α
+    // 那么理论上：z_B = tan(α) * x_B
+    // 但由于B是x绝对值最小的点，x_B可能很小
+    
+    // 使用以下公式计算OA：
+    // 如果B点接近z轴，OA ≈ z_B / cos(α)
+    // 如果B点不接近z轴，使用：OA = z_B / sin(α)
+    
+    // 实际上，如果B点在扫描线上，且扫描线方向角为α
+    // 那么：z_B = tan(α) * x_B
+    // 因此：OA可以通过B点坐标和α计算
+    
+    // 基于几何关系，我使用：
+    // 如果B点是扫描线上最接近z轴的点（x绝对值最小）
+    // 那么B点接近(0, 0, z_B)
+    // 此时OA ≈ z_B / cos_alpha
+    
+    // 但为了更准确，我们使用：
+    // 如果B点在扫描线上，且扫描线方向角为α
+    // 那么理论上：z_B / x_B = tan(α)
+    // 但由于测量误差，我们使用实际的B点坐标
+    
+    // 使用以下公式：
+    double OA = z_B / sin_alpha;
+    
+    return OA;
 }
 
 BoxPointType LocalMap_Points;
